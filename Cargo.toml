@@ -1,6 +1,6 @@
 [package]
 name = "bnet-account-switcher"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "MIT"
 description = "Blizzard Battle.net account switcher supporting one-click region switching and cross-region multi-open on Windows"
@@ -18,8 +18,10 @@ uuid = { version = "1", features = ["v4"] }
 winreg = "0.55"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }

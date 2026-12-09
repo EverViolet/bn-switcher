@@ -87,6 +87,21 @@ fn run_cli(args: &[String]) -> Result<()> {
                 );
             }
             println!("运行中战网主进程数: {} ({:?})", mains.len(), mains.iter().map(|p| p.pid).collect::<Vec<_>>());
+            if let Ok(ctrl) = SwitcherController::new() {
+                let snap = ctrl.snapshot();
+                println!("自动识别到已登录账号数: {}", snap.tracked_instances.len());
+                for inst in &snap.tracked_instances {
+                    if let Some(acct) = snap.vault.find_by_id(&inst.account_id) {
+                        println!(
+                            "  - PID {} -> [{}] {} (状态: {})",
+                            inst.pid,
+                            acct.region.code(),
+                            acct.display_name,
+                            if inst.login_confirmed { "运行中" } else { "启动中" }
+                        );
+                    }
+                }
+            }
             println!("UnifiedAuth 注册表令牌键数: {}", tokens.len());
             Ok(())
         }

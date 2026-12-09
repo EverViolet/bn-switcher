@@ -1,21 +1,28 @@
 use anyhow::{Context, Result};
+use chrono::{DateTime, Local};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, BOOL, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, HANDLE,
-    HWND, INVALID_HANDLE_VALUE, LPARAM, NTSTATUS,
+    CloseHandle, DuplicateHandle, BOOL, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, FILETIME,
+    HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, NTSTATUS,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    GetFileType, GetFinalPathNameByHandleW, FILE_TYPE_DISK,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_DUP_HANDLE,
+    GetCurrentProcess, GetCurrentThread, GetProcessTimes, OpenProcess, TerminateProcess,
+    WaitForSingleObject, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -330,21 +337,13 @@ pub fn is_bnet_ipc_authority_handle(type_name: &str, object_name: &str) -> bool 
     }
 }
 
-/// Closes Battle.net's IPC authority lock handles (`Battle.net IPC Queue Lock` Mutant and
-/// `Battle.net IPC Queue` Section) in all currently running `Battle.net.exe` processes so the
-/// next spawned instance can obtain `authoritative = true` and auto-login via `UnifiedAuth`.
-///
-/// Returns the number of handles closed.
-pub fn release_bnet_ipc_authority_locks() -> Result<usize> {
-    let target_pids: HashSet<usize> = list_all_bnet_pids()
-        .into_iter()
-        .map(|p| p as usize)
-        .collect();
+/// Queries the system extended handle table and returns handle values grouped by PID
+/// for the requested set of target PIDs.
+fn query_handles_for_pids(target_pids: &HashSet<usize>) -> Result<HashMap<u32, Vec<usize>>> {
     if target_pids.is_empty() {
-        return Ok(0);
+        return Ok(HashMap::new());
     }
 
-    // 1. Query system extended handle table.
     let mut buf_len: usize = 4 * 1024 * 1024;
     let mut buf: Vec<u8>;
     loop {
@@ -361,7 +360,7 @@ pub fn release_bnet_ipc_authority_locks() -> Result<usize> {
         if status == STATUS_INFO_LENGTH_MISMATCH {
             buf_len = (buf_len * 2).max(ret_len as usize + 65536);
             if buf_len > 256 * 1024 * 1024 {
-                anyhow::bail!("系统句柄表过大，无法枚举 Battle.net IPC 句柄");
+                anyhow::bail!("系统句柄表过大，无法枚举 Battle.net 句柄");
             }
             continue;
         }
@@ -377,11 +376,10 @@ pub fn release_bnet_ipc_authority_locks() -> Result<usize> {
     let header_size = std::mem::size_of::<usize>() * 2;
     let entry_size = std::mem::size_of::<SystemHandleTableEntryInfoEx>();
     if buf.len() < header_size {
-        return Ok(0);
+        return Ok(HashMap::new());
     }
     let handle_count = unsafe { *(buf.as_ptr() as *const usize) };
 
-    // Group handle values by target Battle.net PID.
     let mut handles_by_pid: HashMap<u32, Vec<usize>> = HashMap::new();
     let max_entries = (buf.len() - header_size) / entry_size;
     let count = handle_count.min(max_entries);
@@ -395,6 +393,24 @@ pub fn release_bnet_ipc_authority_locks() -> Result<usize> {
                 .or_default()
                 .push(entry.handle_value);
         }
+    }
+
+    Ok(handles_by_pid)
+}
+
+/// Closes Battle.net's IPC authority lock handles (`Battle.net IPC Queue Lock` Mutant and
+/// `Battle.net IPC Queue` Section) in all currently running `Battle.net.exe` processes so the
+/// next spawned instance can obtain `authoritative = true` and auto-login via `UnifiedAuth`.
+///
+/// Returns the number of handles closed.
+pub fn release_bnet_ipc_authority_locks() -> Result<usize> {
+    let target_pids: HashSet<usize> = list_all_bnet_pids()
+        .into_iter()
+        .map(|p| p as usize)
+        .collect();
+    let handles_by_pid = query_handles_for_pids(&target_pids)?;
+    if handles_by_pid.is_empty() {
+        return Ok(0);
     }
 
     let cur_proc = unsafe { GetCurrentProcess() };
@@ -473,6 +489,339 @@ pub fn release_bnet_ipc_authority_locks() -> Result<usize> {
     Ok(closed_count)
 }
 
+// ============================================================================
+// Running Battle.net Instance Discovery (Survives Switcher Restart)
+// ============================================================================
+
+/// Runtime identity metadata discovered from an already-running `Battle.net.exe` main process.
+#[derive(Debug, Clone)]
+pub struct DiscoveredBnetProcess {
+    pub pid: u32,
+    /// Decimal `account_id_lo` parsed from open `Account\<id>\account.db` (or `BrowserCaches\<id>`).
+    pub account_id_lo: Option<i64>,
+    /// True if `Account\<id>\account.db` itself is open (confirms login has completed).
+    pub has_open_account_db: bool,
+    /// Exact open `battle.net-*.log` file owned by this process.
+    pub log_file: Option<PathBuf>,
+    /// Process creation timestamp in local time (`%Y-%m-%d %H:%M:%S`).
+    pub started_at: Option<String>,
+}
+
+/// Inspects open disk file handles of the specified main `Battle.net.exe` PIDs to identify
+/// each instance's open `account.db` (`account_id_lo`) and `battle.net-*.log` file.
+///
+/// Uses a dedicated helper thread with `CancelSynchronousIo` timeout protection so that
+/// synchronous named-pipe `File` handles can never hang the caller.
+pub fn inspect_bnet_processes(target_pids: &[u32]) -> Result<Vec<DiscoveredBnetProcess>> {
+    if target_pids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let pid_set: HashSet<usize> = target_pids.iter().map(|&p| p as usize).collect();
+    let handles_by_pid = query_handles_for_pids(&pid_set)?;
+    let cur_proc = unsafe { GetCurrentProcess() };
+    let mut prober = DiskPathProber::spawn();
+    let mut results = Vec::with_capacity(target_pids.len());
+
+    for &pid in target_pids {
+        let mut info = DiscoveredBnetProcess {
+            pid,
+            account_id_lo: None,
+            has_open_account_db: false,
+            log_file: None,
+            started_at: get_process_start_time_string(pid),
+        };
+
+        let Some(handles) = handles_by_pid.get(&pid) else {
+            results.push(info);
+            continue;
+        };
+
+        let hproc = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, pid) };
+        if hproc.is_null() || hproc == INVALID_HANDLE_VALUE {
+            results.push(info);
+            continue;
+        }
+
+        for &hval in handles {
+            let mut dup: HANDLE = ptr::null_mut();
+            let ok = unsafe {
+                DuplicateHandle(
+                    hproc,
+                    hval as HANDLE,
+                    cur_proc,
+                    &mut dup,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            if ok == 0 || dup.is_null() {
+                continue;
+            }
+
+            let is_file = query_object_unicode_string(dup, OBJECT_TYPE_INFORMATION)
+                .map(|t| t == "File")
+                .unwrap_or(false);
+            if !is_file {
+                unsafe {
+                    CloseHandle(dup);
+                }
+                continue;
+            }
+
+            // Transfers ownership of `dup` to the prober worker (which closes it after querying).
+            if let Some(raw_path) = prober.query_disk_path_and_close(dup) {
+                let clean = strip_extended_path_prefix(&raw_path);
+                if !info.has_open_account_db {
+                    if let Some((acct_id, is_db)) = extract_bnet_account_id_from_path(&clean) {
+                        if is_db || info.account_id_lo.is_none() {
+                            info.account_id_lo = Some(acct_id);
+                            if is_db {
+                                info.has_open_account_db = true;
+                            }
+                        }
+                    }
+                }
+                if info.log_file.is_none() && is_bnet_main_log_path(&clean) {
+                    info.log_file = Some(PathBuf::from(&clean));
+                }
+            }
+
+            if info.has_open_account_db && info.log_file.is_some() {
+                break;
+            }
+        }
+
+        unsafe {
+            CloseHandle(hproc);
+        }
+        results.push(info);
+    }
+
+    Ok(results)
+}
+
+/// Single reusable worker thread that queries `GetFileType` + `GetFinalPathNameByHandleW`
+/// with a bounded timeout and `CancelSynchronousIo` escape hatch.
+struct DiskPathProber {
+    req_tx: Option<mpsc::Sender<usize>>,
+    resp_rx: mpsc::Receiver<Option<String>>,
+    worker_thread_handle: HANDLE,
+    join_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl DiskPathProber {
+    fn spawn() -> Self {
+        let (req_tx, req_rx) = mpsc::channel::<usize>();
+        let (resp_tx, resp_rx) = mpsc::channel::<Option<String>>();
+        let (th_tx, th_rx) = mpsc::channel::<usize>();
+
+        let join_handle = thread::Builder::new()
+            .name("bnet-handle-prober".into())
+            .spawn(move || {
+                let mut real_thread: HANDLE = ptr::null_mut();
+                unsafe {
+                    let cur_proc = GetCurrentProcess();
+                    let cur_thread = GetCurrentThread();
+                    DuplicateHandle(
+                        cur_proc,
+                        cur_thread,
+                        cur_proc,
+                        &mut real_thread,
+                        0,
+                        0,
+                        DUPLICATE_SAME_ACCESS,
+                    );
+                }
+                let _ = th_tx.send(real_thread as usize);
+
+                while let Ok(hval) = req_rx.recv() {
+                    let h = hval as HANDLE;
+                    let result = unsafe {
+                        if GetFileType(h) == FILE_TYPE_DISK {
+                            let mut wbuf = vec![0u16; 1024];
+                            let n =
+                                GetFinalPathNameByHandleW(h, wbuf.as_mut_ptr(), wbuf.len() as u32, 0);
+                            if n > 0 && (n as usize) < wbuf.len() {
+                                Some(String::from_utf16_lossy(&wbuf[..n as usize]))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    unsafe {
+                        CloseHandle(h);
+                    }
+                    if resp_tx.send(result).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok();
+
+        let worker_thread_handle = th_rx
+            .recv_timeout(Duration::from_millis(500))
+            .map(|v| v as HANDLE)
+            .unwrap_or(ptr::null_mut());
+
+        Self {
+            req_tx: Some(req_tx),
+            resp_rx,
+            worker_thread_handle,
+            join_handle,
+        }
+    }
+
+    fn query_disk_path_and_close(&mut self, handle: HANDLE) -> Option<String> {
+        let Some(ref tx) = self.req_tx else {
+            unsafe {
+                CloseHandle(handle);
+            }
+            return None;
+        };
+        if tx.send(handle as usize).is_err() {
+            unsafe {
+                CloseHandle(handle);
+            }
+            return None;
+        }
+        match self.resp_rx.recv_timeout(Duration::from_millis(60)) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if !self.worker_thread_handle.is_null() {
+                    unsafe {
+                        CancelSynchronousIo(self.worker_thread_handle);
+                    }
+                }
+                match self.resp_rx.recv_timeout(Duration::from_millis(40)) {
+                    Ok(res) => res,
+                    Err(_) => {
+                        // Detach stuck worker and spawn a fresh one so caller never blocks.
+                        let _ = self.req_tx.take();
+                        let _ = self.join_handle.take();
+                        if !self.worker_thread_handle.is_null() {
+                            unsafe {
+                                CloseHandle(self.worker_thread_handle);
+                            }
+                            self.worker_thread_handle = ptr::null_mut();
+                        }
+                        *self = Self::spawn();
+                        None
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+        }
+    }
+}
+
+impl Drop for DiskPathProber {
+    fn drop(&mut self) {
+        self.req_tx.take();
+        if let Some(jh) = self.join_handle.take() {
+            let _ = jh.join();
+        }
+        if !self.worker_thread_handle.is_null() {
+            unsafe {
+                CloseHandle(self.worker_thread_handle);
+            }
+            self.worker_thread_handle = ptr::null_mut();
+        }
+    }
+}
+
+/// Strips Win32 extended-length path prefixes returned by `GetFinalPathNameByHandleW`.
+pub fn strip_extended_path_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", rest)
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
+/// Extracts `(account_id_lo, is_account_db)` from a Battle.net open file path.
+///
+/// Matches:
+/// - `...\Battle.net\Account\<digits>\account.db` -> `Some((id, true))`
+/// - `...\Battle.net\BrowserCaches\<digits>\...`  -> `Some((id, false))`
+pub fn extract_bnet_account_id_from_path(path: &str) -> Option<(i64, bool)> {
+    let parts: Vec<&str> = path.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+    for i in 0..parts.len() {
+        if parts[i].eq_ignore_ascii_case("Battle.net") && i + 2 < parts.len() {
+            if parts[i + 1].eq_ignore_ascii_case("Account")
+                && i + 3 < parts.len()
+                && parts[i + 3].eq_ignore_ascii_case("account.db")
+            {
+                if let Ok(id) = parts[i + 2].parse::<i64>() {
+                    if id > 0 {
+                        return Some((id, true));
+                    }
+                }
+            } else if parts[i + 1].eq_ignore_ascii_case("BrowserCaches") {
+                if let Ok(id) = parts[i + 2].parse::<i64>() {
+                    if id > 0 {
+                        return Some((id, false));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns true if `path` points to a Battle.net main log file (`...\Battle.net\Logs\battle.net-*.log`).
+pub fn is_bnet_main_log_path(path: &str) -> bool {
+    let parts: Vec<&str> = path.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+    if parts.len() < 3 {
+        return false;
+    }
+    let file = parts[parts.len() - 1].to_ascii_lowercase();
+    let logs = parts[parts.len() - 2];
+    let bnet = parts[parts.len() - 3];
+    bnet.eq_ignore_ascii_case("Battle.net")
+        && logs.eq_ignore_ascii_case("Logs")
+        && file.starts_with("battle.net-")
+        && file.ends_with(".log")
+}
+
+fn get_process_start_time_string(pid: u32) -> Option<String> {
+    unsafe {
+        let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if hproc.is_null() || hproc == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut creation: FILETIME = std::mem::zeroed();
+        let mut exit: FILETIME = std::mem::zeroed();
+        let mut kernel: FILETIME = std::mem::zeroed();
+        let mut user: FILETIME = std::mem::zeroed();
+        let ok = GetProcessTimes(hproc, &mut creation, &mut exit, &mut kernel, &mut user);
+        CloseHandle(hproc);
+        if ok == 0 {
+            return None;
+        }
+        filetime_to_local_string(creation.dwHighDateTime, creation.dwLowDateTime)
+    }
+}
+
+fn filetime_to_local_string(high: u32, low: u32) -> Option<String> {
+    const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+    let ticks = ((high as u64) << 32) | (low as u64);
+    if ticks < WINDOWS_TO_UNIX_EPOCH_100NS {
+        return None;
+    }
+    let unix_100ns = ticks - WINDOWS_TO_UNIX_EPOCH_100NS;
+    let secs = (unix_100ns / 10_000_000) as i64;
+    let nanos = ((unix_100ns % 10_000_000) * 100) as u32;
+    let dt_utc = DateTime::from_timestamp(secs, nanos)?;
+    let dt_local: DateTime<Local> = dt_utc.into();
+    Some(dt_local.format("%Y-%m-%d %H:%M:%S").to_string())
+}
+
 fn query_object_unicode_string(handle: HANDLE, info_class: u32) -> Option<String> {
     let mut buf = vec![0u8; 4096];
     let mut ret_len: u32 = 0;
@@ -522,6 +871,38 @@ mod tests {
         assert!(!is_bnet_ipc_authority_handle(
             "Semaphore",
             r"\Sessions\1\BaseNamedObjects\User:alice:Battle.net IPC Queue"
+        ));
+    }
+
+    #[test]
+    fn extracts_account_id_and_log_paths_from_open_files() {
+        assert_eq!(
+            strip_extended_path_prefix(r"\\?\C:\Users\alice\AppData\Local\Battle.net\Logs\battle.net-1.log"),
+            r"C:\Users\alice\AppData\Local\Battle.net\Logs\battle.net-1.log"
+        );
+        assert_eq!(
+            extract_bnet_account_id_from_path(
+                r"C:\Users\alice\AppData\Local\Battle.net\Account\219836678\account.db"
+            ),
+            Some((219_836_678, true))
+        );
+        assert_eq!(
+            extract_bnet_account_id_from_path(
+                r"C:\Users\alice\AppData\Local\Battle.net\BrowserCaches\686471522\LOCK"
+            ),
+            Some((686_471_522, false))
+        );
+        assert_eq!(
+            extract_bnet_account_id_from_path(
+                r"C:\Users\alice\AppData\Local\Battle.net\BrowserCaches\common\LOCK"
+            ),
+            None
+        );
+        assert!(is_bnet_main_log_path(
+            r"C:\Users\alice\AppData\Local\Battle.net\Logs\battle.net-20261209T022933.108588.log"
+        ));
+        assert!(!is_bnet_main_log_path(
+            r"C:\Users\alice\AppData\Local\Battle.net\Logs\libcef-20261209T022933.108588.log"
         ));
     }
 }

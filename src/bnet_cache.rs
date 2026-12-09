@@ -184,6 +184,46 @@ pub fn load_live_login_cache() -> Vec<CachedLoginEntry> {
         .unwrap_or_default()
 }
 
+/// Loads `login_cache` entries from the default `%LOCALAPPDATA%\Battle.net\CachedData.db`
+/// plus any sibling `CachedData.db` adjacent to discovered Battle.net log files.
+pub fn load_login_cache_with_extra(extra_log_paths: &[PathBuf]) -> Vec<CachedLoginEntry> {
+    let mut seen_db_paths: Vec<PathBuf> = Vec::new();
+    let mut entries = Vec::new();
+
+    if let Ok(default_db) = default_cached_data_path() {
+        if let Ok(list) = read_login_cache(&default_db) {
+            entries.extend(list);
+        }
+        seen_db_paths.push(default_db);
+    }
+
+    for log_path in extra_log_paths {
+        if let Some(candidate_db) = log_path
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|root| root.join("CachedData.db"))
+        {
+            if !seen_db_paths.iter().any(|p| p == &candidate_db) {
+                if let Ok(list) = read_login_cache(&candidate_db) {
+                    for row in list {
+                        let dup = entries.iter().any(|e| {
+                            e.account_id_lo == row.account_id_lo
+                                && e.name_hash == row.name_hash
+                                && e.environment == row.environment
+                        });
+                        if !dup {
+                            entries.push(row);
+                        }
+                    }
+                }
+                seen_db_paths.push(candidate_db);
+            }
+        }
+    }
+
+    entries
+}
+
 pub fn find_battle_tag_for_account(
     account_name: &str,
     region: Region,

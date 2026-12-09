@@ -91,7 +91,7 @@ pub struct SwitcherApp {
 
 impl SwitcherApp {
     pub fn new(cc: &eframe::CreationContext<'_>, controller: SwitcherController) -> Self {
-        configure_chinese_fonts(&cc.egui_ctx);
+        configure_system_fonts(&cc.egui_ctx);
         configure_blizzard_dark_theme(&cc.egui_ctx);
 
         Self {
@@ -1251,42 +1251,67 @@ fn log_level_color(level: LogLevel) -> Color32 {
     }
 }
 
-fn configure_chinese_fonts(ctx: &egui::Context) {
+fn build_system_font_definitions(fonts_dir: &std::path::Path) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
+
+    // Load one font per script family so Chinese (SC/TC), Korean (Hangul), Japanese (Kana/Kanji),
+    // and UI symbols all render cleanly without tofu boxes.
+    let script_groups: &[(&str, &[&str])] = &[
+        (
+            "win_zh_sc",
+            &["msyh.ttc", "msyhl.ttc", "simhei.ttf", "simsun.ttc", "Deng.ttf"],
+        ),
+        (
+            "win_kr",
+            &["malgun.ttf", "malgunsl.ttf", "gulim.ttc", "batang.ttc"],
+        ),
+        (
+            "win_jp",
+            &["YuGothM.ttc", "YuGothR.ttc", "meiryo.ttc", "msgothic.ttc"],
+        ),
+        ("win_zh_tc", &["msjh.ttc", "msjhl.ttc"]),
+        ("win_sym", &["seguisym.ttf"]),
+    ];
+
+    let mut loaded_names: Vec<String> = Vec::new();
+    for &(family_key, candidates) in script_groups {
+        for file_name in candidates {
+            let p = fonts_dir.join(file_name);
+            if let Ok(bytes) = std::fs::read(&p) {
+                fonts
+                    .font_data
+                    .insert(family_key.to_owned(), FontData::from_owned(bytes).into());
+                loaded_names.push(family_key.to_owned());
+                break;
+            }
+        }
+    }
+
+    if !loaded_names.is_empty() {
+        let mut proportional = loaded_names.clone();
+        if let Some(existing) = fonts.families.get(&FontFamily::Proportional) {
+            proportional.extend(existing.iter().cloned());
+        }
+        fonts
+            .families
+            .insert(FontFamily::Proportional, proportional);
+
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .extend(loaded_names);
+    }
+
+    fonts
+}
+
+fn configure_system_fonts(ctx: &egui::Context) {
     let windir = std::env::var_os("WINDIR")
         .or_else(|| std::env::var_os("SystemRoot"))
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
-    let fonts_dir = windir.join("Fonts");
-
-    let candidates = [
-        "msyh.ttc",
-        "msyhl.ttc",
-        "msjh.ttc",
-        "simhei.ttf",
-        "simsun.ttc",
-        "deng.ttf",
-    ];
-
-    for file_name in candidates {
-        let p = fonts_dir.join(file_name);
-        if let Ok(bytes) = std::fs::read(&p) {
-            fonts
-                .font_data
-                .insert("win_cjk".to_owned(), FontData::from_owned(bytes).into());
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .insert(0, "win_cjk".to_owned());
-            fonts
-                .families
-                .entry(FontFamily::Monospace)
-                .or_default()
-                .push("win_cjk".to_owned());
-            break;
-        }
-    }
+    let fonts = build_system_font_definitions(&windir.join("Fonts"));
     ctx.set_fonts(fonts);
 }
 
@@ -1335,4 +1360,47 @@ fn configure_blizzard_dark_theme(ctx: &egui::Context) {
     ctx.set_theme(egui::ThemePreference::Dark);
     ctx.set_visuals_of(egui::Theme::Dark, visuals.clone());
     ctx.set_visuals_of(egui::Theme::Light, visuals);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_fonts_render_cjk_and_korean_glyphs_on_windows() {
+        let windir = std::env::var_os("WINDIR")
+            .or_else(|| std::env::var_os("SystemRoot"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let fonts_dir = windir.join("Fonts");
+        let defs = build_system_font_definitions(&fonts_dir);
+        let prop = defs.families.get(&FontFamily::Proportional).unwrap();
+
+        let has_kr_font = fonts_dir.join("malgun.ttf").is_file();
+        let has_zh_font = fonts_dir.join("msyh.ttc").is_file();
+
+        if has_kr_font {
+            assert!(defs.font_data.contains_key("win_kr"));
+            assert!(prop.iter().any(|k| k == "win_kr"));
+        }
+        if has_zh_font {
+            assert!(defs.font_data.contains_key("win_zh_sc"));
+            assert_eq!(prop.first().map(String::as_str), Some("win_zh_sc"));
+        }
+
+        let fonts = egui::epaint::Fonts::new(1.0, 2048, defs);
+        let font_id = egui::FontId::proportional(15.0);
+        if has_kr_font {
+            assert!(
+                fonts.has_glyphs(&font_id, "한글가힣ㄱㅎㅏㅣ#1234"),
+                "Korean Hangul glyphs should be covered by fallback fonts"
+            );
+        }
+        if has_zh_font {
+            assert!(
+                fonts.has_glyphs(&font_id, "暴雪战网账号切换器★●"),
+                "Simplified Chinese and UI symbols should be covered"
+            );
+        }
+    }
 }

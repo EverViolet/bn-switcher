@@ -73,6 +73,8 @@ pub struct SharedState {
     /// Tracks which profile ID was most recently launched for a given `UnifiedAuth` hash,
     /// so auto-sync never mixes tokens when two profiles share the same email across regions.
     pub last_launched_by_hash: HashMap<String, String>,
+    /// Throttles repeated handle scans for untracked PIDs that haven't logged in yet.
+    pub last_probe_by_pid: HashMap<u32, Instant>,
 }
 
 impl SharedState {
@@ -193,15 +195,28 @@ impl SwitcherController {
             capture_session: None,
             logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
             last_launched_by_hash: HashMap::new(),
+            last_probe_by_pid: HashMap::new(),
         };
+
+        // Immediately recognize already-logged-in Battle.net instances (survives switcher restarts).
+        let recognized = reconcile_running_instances_locked(&mut initial, true);
 
         initial.push_log(
             LogLevel::Info,
-            format!(
-                "已就绪：已载入 {} 个账号，当前检测到 {} 个运行中的战网主进程。",
-                initial.vault.accounts.len(),
-                initial.running_bnet_pids.len()
-            ),
+            if recognized > 0 {
+                format!(
+                    "已就绪：已载入 {} 个账号，当前检测到 {} 个运行中的战网客户端（已自动识别 {} 个已登录账号）。",
+                    initial.vault.accounts.len(),
+                    initial.running_bnet_pids.len(),
+                    recognized
+                )
+            } else {
+                format!(
+                    "已就绪：已载入 {} 个账号，当前检测到 {} 个运行中的战网客户端。",
+                    initial.vault.accounts.len(),
+                    initial.running_bnet_pids.len()
+                )
+            },
         );
 
         let state = Arc::new(Mutex::new(initial));
@@ -253,7 +268,11 @@ fn worker_loop(state: Arc<Mutex<SharedState>>, rx: Receiver<WorkerCommand>) {
 fn handle_command(state: &Arc<Mutex<SharedState>>, cmd: WorkerCommand) {
     match cmd {
         WorkerCommand::Refresh => {
-            poll_background(state);
+            {
+                let mut s = state.lock().unwrap();
+                s.last_probe_by_pid.clear();
+            }
+            poll_background_with_rescan(state, true);
         }
         WorkerCommand::SwitchTo { account_id } => {
             if let Err(e) = do_switch_to(state, &account_id) {
@@ -931,18 +950,23 @@ fn do_start_capture(
 }
 
 fn poll_background(state: &Arc<Mutex<SharedState>>) {
+    poll_background_with_rescan(state, false);
+}
+
+fn poll_background_with_rescan(state: &Arc<Mutex<SharedState>>, force_rescan: bool) {
     let live_pids = process::list_main_bnet_processes();
     let alive_set: HashSet<u32> = live_pids.iter().map(|p| p.pid).collect();
     let cfg_path = state.lock().unwrap().config_path.clone();
     let live_cfg = bnet_config::read_live_state(&cfg_path).ok();
 
-    let (has_capture, auto_sync) = {
+    let (has_capture, auto_sync, pids_to_probe) = {
         let mut s = state.lock().unwrap();
         s.running_bnet_pids = live_pids;
         s.live_config = live_cfg;
 
-        // Prune exited tracked instances & update log login confirmations
+        // Prune exited tracked instances & probe timestamps, and update log login confirmations
         s.tracked_instances.retain(|t| alive_set.contains(&t.pid));
+        s.last_probe_by_pid.retain(|pid, _| alive_set.contains(pid));
         for inst in &mut s.tracked_instances {
             if !inst.login_confirmed {
                 if let Some(ref lp) = inst.log_file {
@@ -958,8 +982,17 @@ fn poll_background(state: &Arc<Mutex<SharedState>>) {
             }
         }
 
-        (s.capture_session.is_some(), s.vault.settings.auto_sync_tokens)
+        let probe_pids = collect_pids_needing_probe(&s, force_rescan);
+        (
+            s.capture_session.is_some(),
+            s.vault.settings.auto_sync_tokens,
+            probe_pids,
+        )
     };
+
+    if !pids_to_probe.is_empty() {
+        reconcile_pids(state, &pids_to_probe, force_rescan);
+    }
 
     if has_capture {
         let _ = try_finish_capture(state, false);
@@ -1291,5 +1324,321 @@ fn sync_missing_battle_tags(state: &Arc<Mutex<SharedState>>) {
     if changed {
         let vp = s.vault_path.clone();
         let _ = storage::save_vault(&vp, &s.vault);
+    }
+}
+
+fn collect_pids_needing_probe(s: &SharedState, force_rescan: bool) -> Vec<u32> {
+    if s.vault.accounts.is_empty() || s.capture_session.is_some() {
+        return Vec::new();
+    }
+    let now = Instant::now();
+    let mut pids = Vec::new();
+    for proc_info in &s.running_bnet_pids {
+        let pid = proc_info.pid;
+        let already_confirmed = s
+            .tracked_instances
+            .iter()
+            .any(|t| t.pid == pid && t.login_confirmed);
+        if already_confirmed && !force_rescan {
+            continue;
+        }
+        if !force_rescan {
+            if let Some(last) = s.last_probe_by_pid.get(&pid) {
+                if now.duration_since(*last) < Duration::from_secs(3) {
+                    continue;
+                }
+            }
+        }
+        pids.push(pid);
+    }
+    pids
+}
+
+fn reconcile_running_instances_locked(s: &mut SharedState, force_rescan: bool) -> usize {
+    let pids = collect_pids_needing_probe(s, force_rescan);
+    if pids.is_empty() {
+        return 0;
+    }
+    let Ok(discovered) = process::inspect_bnet_processes(&pids) else {
+        return 0;
+    };
+    apply_discovered_instances(s, discovered)
+}
+
+fn reconcile_pids(state: &Arc<Mutex<SharedState>>, pids: &[u32], _force_rescan: bool) {
+    let Ok(discovered) = process::inspect_bnet_processes(pids) else {
+        return;
+    };
+    let mut s = state.lock().unwrap();
+    apply_discovered_instances(&mut s, discovered);
+}
+
+fn apply_discovered_instances(
+    s: &mut SharedState,
+    discovered: Vec<process::DiscoveredBnetProcess>,
+) -> usize {
+    let now = Instant::now();
+    for d in &discovered {
+        s.last_probe_by_pid.insert(d.pid, now);
+    }
+
+    let extra_logs: Vec<PathBuf> = discovered
+        .iter()
+        .filter_map(|d| d.log_file.clone())
+        .collect();
+    let cache_entries = bnet_cache::load_login_cache_with_extra(&extra_logs);
+
+    let mut vault_dirty = false;
+    let mut recognized = 0usize;
+
+    for d in discovered {
+        let log_status = d.log_file.as_deref().and_then(bnet_log::inspect_log_file);
+        let region = log_status
+            .as_ref()
+            .and_then(|st| st.region_configured.or(st.account_site_region));
+        let log_entity_lo = log_status
+            .as_ref()
+            .and_then(|st| st.entity_id.as_deref())
+            .and_then(bnet_cache::parse_entity_account_id_lo);
+        let account_id_lo = d.account_id_lo.or(log_entity_lo);
+
+        let Some(lo) = account_id_lo else {
+            // Update log file on an existing tracked instance if it was missing.
+            if let Some(inst) = s.tracked_instances.iter_mut().find(|t| t.pid == d.pid) {
+                if inst.log_file.is_none() {
+                    inst.log_file = d.log_file;
+                }
+            }
+            continue;
+        };
+
+        let Some(acct_idx) = match_account_for_running_instance(
+            &s.vault.accounts,
+            &cache_entries,
+            lo,
+            region,
+        ) else {
+            continue;
+        };
+
+        // Backfill entity_id / battle_tag if discovered and not yet saved.
+        {
+            let acct = &mut s.vault.accounts[acct_idx];
+            if acct.entity_id.is_none() {
+                acct.entity_id = Some(
+                    log_status
+                        .as_ref()
+                        .and_then(|st| st.entity_id.clone())
+                        .unwrap_or_else(|| format!("1:0:{:x}", lo)),
+                );
+                vault_dirty = true;
+            }
+            if let Some(tag) = bnet_cache::lookup_battle_tag(
+                &cache_entries,
+                &acct.account_name,
+                acct.region,
+                acct.entity_id.as_deref(),
+            ) {
+                if acct.apply_battle_tag(&tag) {
+                    vault_dirty = true;
+                }
+            }
+        }
+
+        let acct = &s.vault.accounts[acct_idx];
+        let login_confirmed = d.has_open_account_db
+            || log_status
+                .as_ref()
+                .map(|st| st.login_triggered)
+                .unwrap_or(false);
+        let authoritative = log_status
+            .as_ref()
+            .and_then(|st| st.multi_instance_authoritative);
+
+        if let Some(existing) = s.tracked_instances.iter_mut().find(|t| t.pid == d.pid) {
+            existing.account_id = acct.id.clone();
+            existing.auth_key_hash = acct.auth_key_hash.clone();
+            if existing.log_file.is_none() {
+                existing.log_file = d.log_file;
+            }
+            if login_confirmed {
+                existing.login_confirmed = true;
+            }
+            if authoritative.is_some() {
+                existing.authoritative = authoritative;
+            }
+        } else {
+            s.tracked_instances.push(TrackedInstance {
+                pid: d.pid,
+                account_id: acct.id.clone(),
+                auth_key_hash: acct.auth_key_hash.clone(),
+                started_at: d.started_at.unwrap_or_else(storage::now_string),
+                log_file: d.log_file,
+                login_confirmed,
+                authoritative,
+            });
+            recognized += 1;
+        }
+    }
+
+    if vault_dirty {
+        let vp = s.vault_path.clone();
+        let _ = storage::save_vault(&vp, &s.vault);
+    }
+
+    recognized
+}
+
+/// Maps a running Battle.net instance's `(account_id_lo, region)` back to an index in `accounts`.
+pub fn match_account_for_running_instance(
+    accounts: &[AccountProfile],
+    cache_entries: &[bnet_cache::CachedLoginEntry],
+    account_id_lo: i64,
+    region: Option<Region>,
+) -> Option<usize> {
+    // 1. Exact match via stored `entity_id` + region
+    if let Some(reg) = region {
+        if let Some(idx) = accounts.iter().position(|a| {
+            a.region == reg
+                && a.entity_id
+                    .as_deref()
+                    .and_then(bnet_cache::parse_entity_account_id_lo)
+                    == Some(account_id_lo)
+        }) {
+            return Some(idx);
+        }
+    }
+
+    // 2. Match via CachedData.db `login_cache` (account_id_lo -> name_hash) + region
+    let matching_hashes: HashSet<&str> = cache_entries
+        .iter()
+        .filter(|e| e.account_id_lo == account_id_lo)
+        .map(|e| e.name_hash.as_str())
+        .collect();
+
+    if let Some(reg) = region {
+        if !matching_hashes.is_empty() {
+            if let Some(idx) = accounts.iter().position(|a| {
+                a.region == reg
+                    && matching_hashes
+                        .contains(bnet_cache::login_cache_name_hash(&a.account_name).as_str())
+            }) {
+                return Some(idx);
+            }
+        }
+    }
+
+    // 3. Fallback: unambiguous match via stored `entity_id` alone
+    let by_entity: Vec<usize> = accounts
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| {
+            a.entity_id
+                .as_deref()
+                .and_then(bnet_cache::parse_entity_account_id_lo)
+                == Some(account_id_lo)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if by_entity.len() == 1 {
+        return Some(by_entity[0]);
+    }
+
+    // 4. Fallback: match via CachedData.db `name_hash` (preferring cache entry's environment region)
+    if !matching_hashes.is_empty() {
+        let by_hash: Vec<usize> = accounts
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| {
+                matching_hashes
+                    .contains(bnet_cache::login_cache_name_hash(&a.account_name).as_str())
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if by_hash.len() == 1 {
+            return Some(by_hash[0]);
+        }
+        if by_hash.len() > 1 {
+            if let Some(cache_env) = cache_entries
+                .iter()
+                .find(|e| e.account_id_lo == account_id_lo)
+                .map(|e| e.environment.as_str())
+            {
+                if let Some(&idx) = by_hash
+                    .iter()
+                    .find(|&&i| accounts[i].region.bgs_address().eq_ignore_ascii_case(cache_env))
+                {
+                    return Some(idx);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bnet_cache::CachedLoginEntry;
+
+    #[test]
+    fn matches_running_instance_by_entity_id_and_region_and_cache() {
+        let mut vault = VaultData::default();
+        vault.upsert_account(
+            Some("CNMain#1001".into()),
+            "user@example.com".into(),
+            Region::Cn,
+            "11111111".into(),
+            b"t1",
+            Some("1:0:d1a7106".into()),
+            Some("CNMain#1001".into()),
+        );
+        vault.upsert_account(
+            Some("KRAlt#2002".into()),
+            "global@example.com".into(),
+            Region::Kr,
+            "22222222".into(),
+            b"t2",
+            None, // entity_id missing -> should match via CachedData.db
+            Some("KRAlt#2002".into()),
+        );
+        vault.upsert_account(
+            Some("USAlt#2002".into()),
+            "global@example.com".into(),
+            Region::Us,
+            "22222222".into(),
+            b"t3",
+            None,
+            Some("USAlt#2002".into()),
+        );
+
+        let cache = vec![CachedLoginEntry {
+            name_hash: bnet_cache::login_cache_name_hash("global@example.com"),
+            environment: "kr.actual.battle.net".into(),
+            battle_tag: "KRAlt#2002".into(),
+            account_id_lo: 1_516_396_952,
+            connected_environments: "EU,KR,US,XX".into(),
+        }];
+
+        // Direct entity_id match
+        assert_eq!(
+            match_account_for_running_instance(&vault.accounts, &cache, 0x0d1a_7106, Some(Region::Cn)),
+            Some(0)
+        );
+        // Same global account disambiguated by region KR vs US via CachedData.db
+        assert_eq!(
+            match_account_for_running_instance(&vault.accounts, &cache, 1_516_396_952, Some(Region::Kr)),
+            Some(1)
+        );
+        assert_eq!(
+            match_account_for_running_instance(&vault.accounts, &cache, 1_516_396_952, Some(Region::Us)),
+            Some(2)
+        );
+        // Unknown account returns None
+        assert_eq!(
+            match_account_for_running_instance(&vault.accounts, &cache, 999_999_999, Some(Region::Cn)),
+            None
+        );
     }
 }
