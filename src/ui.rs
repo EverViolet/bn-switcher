@@ -134,6 +134,10 @@ impl SwitcherApp {
                 } else {
                     a.display_name.to_ascii_lowercase().contains(&q)
                         || a.account_name.to_ascii_lowercase().contains(&q)
+                        || a.battle_tag
+                            .as_deref()
+                            .map(|t| t.to_ascii_lowercase().contains(&q))
+                            .unwrap_or(false)
                         || a.note.to_ascii_lowercase().contains(&q)
                         || a.region.code().to_ascii_lowercase().contains(&q)
                 }
@@ -210,7 +214,7 @@ impl eframe::App for SwitcherApp {
                             ui.label(
                                 RichText::new(status_text)
                                     .size(12.0)
-                                    .color(Color32::from_rgb(154, 170, 194)),
+                                    .color(Color32::from_rgb(184, 200, 224)),
                             );
                         });
                     });
@@ -629,7 +633,7 @@ impl SwitcherApp {
                             "安全说明：本工具仅备份与还原战网自身经 Windows DPAPI 加密后的 UnifiedAuth 注册表密文，不存储也不接触任何明文密码。",
                         )
                         .size(11.5)
-                        .color(Color32::from_rgb(122, 138, 162)),
+                        .color(Color32::from_rgb(164, 182, 208)),
                     );
                 });
             });
@@ -728,14 +732,14 @@ impl SwitcherApp {
                             ui.label(
                                 RichText::new(acct_display)
                                     .size(12.5)
-                                    .color(Color32::from_rgb(154, 170, 196)),
+                                    .color(Color32::from_rgb(174, 192, 218)),
                             );
 
                             if !account.has_token() {
                                 ui.label(
                                     RichText::new(" · 凭据缺失（请重新登录）")
                                         .size(11.5)
-                                        .color(Color32::from_rgb(235, 115, 105)),
+                                        .color(Color32::from_rgb(245, 130, 120)),
                                 );
                             }
 
@@ -743,7 +747,7 @@ impl SwitcherApp {
                                 ui.label(
                                     RichText::new(format!(" · 上次使用 {}", last))
                                         .size(11.5)
-                                        .color(Color32::from_rgb(112, 128, 152)),
+                                        .color(Color32::from_rgb(156, 174, 200)),
                                 );
                             }
 
@@ -751,7 +755,7 @@ impl SwitcherApp {
                                 ui.label(
                                     RichText::new(format!(" · 备注: {}", account.note))
                                         .size(11.5)
-                                        .color(Color32::from_rgb(176, 188, 210)),
+                                        .color(Color32::from_rgb(192, 206, 228)),
                                 );
                             }
                         });
@@ -896,7 +900,7 @@ impl SwitcherApp {
                 ui.label(
                     RichText::new("1. 选择该账号所属大服务器：")
                         .strong()
-                        .color(Color32::from_rgb(220, 232, 248)),
+                        .color(Color32::from_rgb(232, 240, 252)),
                 );
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
@@ -908,15 +912,23 @@ impl SwitcherApp {
                                 .color(if selected {
                                     Color32::WHITE
                                 } else {
-                                    Color32::from_rgb(190, 205, 225)
+                                    Color32::from_rgb(220, 232, 248)
                                 })
                                 .strong(),
                         )
                         .fill(if selected {
                             Color32::from_rgb(cr, cg, cb)
                         } else {
-                            Color32::from_rgb(32, 40, 56)
-                        });
+                            Color32::from_rgb(36, 46, 66)
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if selected {
+                                Color32::from_rgb(cr, cg, cb)
+                            } else {
+                                Color32::from_rgb(66, 86, 118)
+                            },
+                        ));
                         if ui.add(btn).clicked() {
                             self.add_modal.region = r;
                         }
@@ -924,11 +936,11 @@ impl SwitcherApp {
                 });
 
                 ui.add_space(12.0);
-                ui.label("2. 备注名称（可选，留空自动使用账号前缀）：");
+                ui.label("2. 备注名称（可选，留空自动使用战网 ID）：");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.add_modal.display_name)
                         .desired_width(f32::INFINITY)
-                        .hint_text("例如：国服主号 / 亚服守望小号"),
+                        .hint_text("例如：国服主号 / 留空自动显示 Name#1234"),
                 );
 
                 ui.add_space(10.0);
@@ -942,10 +954,10 @@ impl SwitcherApp {
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(
-                        "提示：启动后请在战网窗口中完成一次登录（确保勾选自动保持登录），切换器将自动捕获并永久储存该账号的 DPAPI 加密令牌。",
+                        "提示：启动后请在战网窗口中完成一次登录（确保勾选自动保持登录），切换器将自动捕获并永久储存登录凭据。",
                     )
                     .size(12.0)
-                    .color(Color32::from_rgb(148, 165, 190)),
+                    .color(Color32::from_rgb(176, 194, 218)),
                 );
 
                 ui.add_space(14.0);
@@ -1090,7 +1102,7 @@ impl SwitcherApp {
                         "  说明：通过 Battle.net.config 写入目标大区可避免战网触发 DeleteToken() 清空令牌，同时保持登录页全服区域解锁。",
                     )
                     .size(11.5)
-                    .color(Color32::from_rgb(138, 152, 174)),
+                    .color(Color32::from_rgb(172, 188, 212)),
                 );
 
                 ui.add_space(10.0);
@@ -1114,7 +1126,7 @@ impl SwitcherApp {
                 ui.label(
                     RichText::new(format!("仓库路径: {}", snap.vault_path.display()))
                         .size(11.0)
-                        .color(Color32::from_rgb(118, 132, 154)),
+                        .color(Color32::from_rgb(156, 174, 200)),
                 );
 
                 ui.add_space(12.0);
@@ -1280,15 +1292,47 @@ fn configure_chinese_fonts(ctx: &egui::Context) {
 
 fn configure_blizzard_dark_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = Color32::from_rgb(20, 26, 38);
+    visuals.window_fill = Color32::from_rgb(22, 28, 41);
+    visuals.window_stroke = Stroke::new(1.0, Color32::from_rgb(56, 74, 104));
     visuals.panel_fill = Color32::from_rgb(18, 22, 31);
+    visuals.faint_bg_color = Color32::from_rgb(26, 33, 48);
     visuals.extreme_bg_color = Color32::from_rgb(13, 17, 25);
     visuals.selection.bg_fill = Color32::from_rgb(0, 128, 210);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(33, 42, 60);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(44, 58, 82);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(0, 132, 214);
+    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+
+    // Ensure high-contrast readable text on every dark surface regardless of OS light/dark mode.
+    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(26, 33, 48);
+    visuals.widgets.noninteractive.fg_stroke =
+        Stroke::new(1.0, Color32::from_rgb(220, 230, 245));
+    visuals.widgets.noninteractive.bg_stroke =
+        Stroke::new(1.0, Color32::from_rgb(48, 62, 86));
+
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(35, 45, 64);
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(35, 45, 64);
+    visuals.widgets.inactive.fg_stroke =
+        Stroke::new(1.0, Color32::from_rgb(228, 236, 250));
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(62, 78, 108));
     visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(46, 60, 86);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(46, 60, 86);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(92, 124, 168));
     visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+
+    visuals.widgets.active.bg_fill = Color32::from_rgb(0, 132, 214);
+    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(0, 132, 214);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
     visuals.widgets.active.corner_radius = CornerRadius::same(6);
-    ctx.set_visuals(visuals);
+
+    visuals.widgets.open.bg_fill = Color32::from_rgb(40, 52, 74);
+    visuals.widgets.open.weak_bg_fill = Color32::from_rgb(40, 52, 74);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.open.corner_radius = CornerRadius::same(6);
+
+    // Lock egui to Dark preference and apply the same visuals to both slots so Windows Light Mode
+    // can never switch modals or controls back to dark-on-dark or light-on-light colors.
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.set_visuals_of(egui::Theme::Dark, visuals.clone());
+    ctx.set_visuals_of(egui::Theme::Light, visuals);
 }

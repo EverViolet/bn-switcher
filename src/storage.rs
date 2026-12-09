@@ -23,6 +23,8 @@ pub struct AccountProfile {
     pub auth_key_hash: String,
     pub token_blob_b64: String,
     #[serde(default)]
+    pub battle_tag: Option<String>,
+    #[serde(default)]
     pub entity_id: Option<String>,
     #[serde(default)]
     pub note: String,
@@ -43,6 +45,7 @@ impl AccountProfile {
         auth_key_hash: String,
         token_blob: &[u8],
         entity_id: Option<String>,
+        battle_tag: Option<String>,
     ) -> Self {
         let now = now_string();
         Self {
@@ -52,6 +55,7 @@ impl AccountProfile {
             region,
             auth_key_hash,
             token_blob_b64: BASE64.encode(token_blob),
+            battle_tag,
             entity_id,
             note: String::new(),
             pinned: false,
@@ -59,6 +63,30 @@ impl AccountProfile {
             last_used_at: None,
             token_updated_at: Some(now),
         }
+    }
+
+    /// Returns true if `display_name` is still the auto-generated fallback `<prefix> (<REGION>)`.
+    pub fn is_using_fallback_display_name(&self) -> bool {
+        self.display_name.trim() == default_display_name(&self.account_name, self.region)
+    }
+
+    /// Records the discovered BattleTag (`Name#1234`) and upgrades `display_name` automatically
+    /// if the user has not customized it.
+    pub fn apply_battle_tag(&mut self, tag: &str) -> bool {
+        let clean = tag.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        if self.battle_tag.as_deref() != Some(clean) {
+            self.battle_tag = Some(clean.to_string());
+            changed = true;
+        }
+        if self.is_using_fallback_display_name() && self.display_name != clean {
+            self.display_name = clean.to_string();
+            changed = true;
+        }
+        changed
     }
 
     pub fn token_bytes(&self) -> Result<Vec<u8>> {
@@ -156,8 +184,13 @@ impl VaultData {
         auth_key_hash: String,
         token_blob: &[u8],
         entity_id: Option<String>,
+        battle_tag: Option<String>,
     ) -> (String, bool) {
         let clean_account = account_name.trim().to_string();
+        let clean_tag = battle_tag
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         if let Some(existing) = self.find_by_region_and_account_mut(region, &clean_account) {
             existing.auth_key_hash = auth_key_hash;
             existing.set_token_bytes(token_blob);
@@ -169,12 +202,16 @@ impl VaultData {
             if entity_id.is_some() {
                 existing.entity_id = entity_id;
             }
+            if let Some(ref tag) = clean_tag {
+                existing.apply_battle_tag(tag);
+            }
             return (existing.id.clone(), true);
         }
 
         let name = display_name
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
+            .or_else(|| clean_tag.clone())
             .unwrap_or_else(|| default_display_name(&clean_account, region));
         let profile = AccountProfile::new(
             name,
@@ -183,6 +220,7 @@ impl VaultData {
             auth_key_hash,
             token_blob,
             entity_id,
+            clean_tag,
         );
         let id = profile.id.clone();
         self.accounts.push(profile);
@@ -297,6 +335,7 @@ mod tests {
             "11111111".into(),
             b"cn-dpapi-v1",
             None,
+            None,
         );
         assert!(!upd1);
         assert_eq!(vault.accounts.len(), 1);
@@ -309,12 +348,13 @@ mod tests {
             "11111111".into(),
             b"kr-dpapi-v1",
             None,
+            Some("GlobalTag#1234".into()),
         );
         assert!(!upd2);
         assert_ne!(id_cn, id_kr);
         assert_eq!(vault.accounts.len(), 2);
 
-        // Re-capturing CN email updates token in place
+        // Re-capturing CN email updates token in place without overwriting custom display name
         let (id_cn2, upd3) = vault.upsert_account(
             None,
             "PLAYER@example.com".into(),
@@ -322,12 +362,46 @@ mod tests {
             "11111111".into(),
             b"cn-dpapi-v2",
             Some("1:0:abc".into()),
+            Some("CnTag#5678".into()),
         );
         assert!(upd3);
         assert_eq!(id_cn, id_cn2);
         assert_eq!(vault.accounts.len(), 2);
-        assert_eq!(vault.find_by_id(&id_cn).unwrap().token_bytes().unwrap(), b"cn-dpapi-v2");
+        let cn = vault.find_by_id(&id_cn).unwrap();
+        assert_eq!(cn.display_name, "国服主号");
+        assert_eq!(cn.battle_tag.as_deref(), Some("CnTag#5678"));
+        assert_eq!(cn.token_bytes().unwrap(), b"cn-dpapi-v2");
         assert_eq!(vault.find_by_id(&id_kr).unwrap().token_bytes().unwrap(), b"kr-dpapi-v1");
+    }
+
+    #[test]
+    fn defaults_display_name_to_battle_tag_and_upgrades_fallback() {
+        let mut vault = VaultData::default();
+        // Direct BattleTag on creation
+        let (id1, _) = vault.upsert_account(
+            None,
+            "alice@example.com".into(),
+            Region::Cn,
+            "AAAAAAAA".into(),
+            b"tok1",
+            None,
+            Some("Alice#1234".into()),
+        );
+        assert_eq!(vault.find_by_id(&id1).unwrap().display_name, "Alice#1234");
+
+        // Fallback name created first, then upgraded once BattleTag becomes available
+        let (id2, _) = vault.upsert_account(
+            None,
+            "bob@example.com".into(),
+            Region::Kr,
+            "BBBBBBBB".into(),
+            b"tok2",
+            None,
+            None,
+        );
+        assert_eq!(vault.find_by_id(&id2).unwrap().display_name, "bob (KR)");
+        assert!(vault.find_by_id_mut(&id2).unwrap().apply_battle_tag("Bob#5678"));
+        assert_eq!(vault.find_by_id(&id2).unwrap().display_name, "Bob#5678");
     }
 
     #[test]

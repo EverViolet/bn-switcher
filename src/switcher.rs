@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::bnet_cache;
 use crate::bnet_config::{
     self, apply_account_launch_to_json, apply_clean_login_to_json,
     ensure_multi_instance_and_regions_to_json, LiveConfigState,
@@ -160,6 +161,7 @@ impl SwitcherController {
         let live_config = bnet_config::read_live_state(&config_path).ok();
 
         // Auto-populate Battle.net.exe path on first run if discoverable.
+        let mut vault_dirty = false;
         if vault.settings.bnet_exe_path.is_none() {
             let install_paths = live_config
                 .as_ref()
@@ -167,8 +169,16 @@ impl SwitcherController {
                 .unwrap_or(&[]);
             if let Some(exe) = registry::discover_bnet_exe(install_paths) {
                 vault.settings.bnet_exe_path = Some(exe.to_string_lossy().to_string());
-                let _ = storage::save_vault(&vault_path, &vault);
+                vault_dirty = true;
             }
+        }
+
+        // Backfill BattleTag (Name#1234) from CachedData.db for existing auto-named profiles.
+        if backfill_battle_tags(&mut vault) {
+            vault_dirty = true;
+        }
+        if vault_dirty {
+            let _ = storage::save_vault(&vault_path, &vault);
         }
 
         let running_bnet_pids = process::list_main_bnet_processes();
@@ -782,6 +792,8 @@ pub fn do_import_current(
         })?;
 
     let entity_id = latest_log.and_then(|l| l.entity_id);
+    let battle_tag =
+        bnet_cache::find_battle_tag_for_account(&account_name, region, entity_id.as_deref());
 
     let mut s = state.lock().unwrap();
     let (id, updated) = s.vault.upsert_account(
@@ -791,6 +803,7 @@ pub fn do_import_current(
         auth_hash.clone(),
         &token_bytes,
         entity_id,
+        battle_tag,
     );
     let vp = s.vault_path.clone();
     storage::save_vault(&vp, &s.vault)?;
@@ -953,6 +966,8 @@ fn poll_background(state: &Arc<Mutex<SharedState>>) {
     } else if auto_sync {
         sync_tracked_tokens(state);
     }
+
+    sync_missing_battle_tags(state);
 }
 
 /// Checks whether an active `CaptureSession` has observed a completed Battle.net login and
@@ -1049,6 +1064,11 @@ fn try_finish_capture(state: &Arc<Mutex<SharedState>>, manual_force: bool) -> Re
         .or_else(|| live_cfg.as_ref().and_then(|c| c.last_login_region))
         .unwrap_or(capture.target_region);
     let entity_id = log_status.as_ref().and_then(|l| l.entity_id.clone());
+    let battle_tag = bnet_cache::find_battle_tag_for_account(
+        &account_name,
+        effective_region,
+        entity_id.as_deref(),
+    );
 
     let mut s = state.lock().unwrap();
     let profile_id = if let Some(ref existing_id) = capture.relogin_account_id {
@@ -1060,6 +1080,9 @@ fn try_finish_capture(state: &Arc<Mutex<SharedState>>, manual_force: bool) -> Re
             if entity_id.is_some() {
                 existing.entity_id = entity_id.clone();
             }
+            if let Some(ref tag) = battle_tag {
+                existing.apply_battle_tag(tag);
+            }
             existing.id.clone()
         } else {
             let (id, _) = s.vault.upsert_account(
@@ -1069,6 +1092,7 @@ fn try_finish_capture(state: &Arc<Mutex<SharedState>>, manual_force: bool) -> Re
                 auth_hash.clone(),
                 &token_bytes,
                 entity_id,
+                battle_tag,
             );
             id
         }
@@ -1085,6 +1109,7 @@ fn try_finish_capture(state: &Arc<Mutex<SharedState>>, manual_force: bool) -> Re
             auth_hash.clone(),
             &token_bytes,
             entity_id,
+            battle_tag,
         );
         id
     };
@@ -1200,4 +1225,71 @@ fn find_live_token_for_account(account_name: &str) -> Result<Option<(String, Vec
         }
     }
     Ok(None)
+}
+
+fn backfill_battle_tags(vault: &mut VaultData) -> bool {
+    let needs_check = vault
+        .accounts
+        .iter()
+        .any(|a| a.battle_tag.is_none() || a.is_using_fallback_display_name());
+    if !needs_check {
+        return false;
+    }
+
+    let entries = bnet_cache::load_live_login_cache();
+    if entries.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    for acct in &mut vault.accounts {
+        if let Some(tag) = bnet_cache::lookup_battle_tag(
+            &entries,
+            &acct.account_name,
+            acct.region,
+            acct.entity_id.as_deref(),
+        ) {
+            if acct.apply_battle_tag(&tag) {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn sync_missing_battle_tags(state: &Arc<Mutex<SharedState>>) {
+    let needs_check = {
+        let s = state.lock().unwrap();
+        s.vault
+            .accounts
+            .iter()
+            .any(|a| a.battle_tag.is_none() || a.is_using_fallback_display_name())
+    };
+    if !needs_check {
+        return;
+    }
+
+    let entries = bnet_cache::load_live_login_cache();
+    if entries.is_empty() {
+        return;
+    }
+
+    let mut s = state.lock().unwrap();
+    let mut changed = false;
+    for acct in &mut s.vault.accounts {
+        if let Some(tag) = bnet_cache::lookup_battle_tag(
+            &entries,
+            &acct.account_name,
+            acct.region,
+            acct.entity_id.as_deref(),
+        ) {
+            if acct.apply_battle_tag(&tag) {
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let vp = s.vault_path.clone();
+        let _ = storage::save_vault(&vp, &s.vault);
+    }
 }

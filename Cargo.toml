@@ -3,7 +3,7 @@ name = "bnet-account-switcher"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Battle.net multi-region account switcher & multi-instance launcher in Rust"
+description = "Blizzard Battle.net account switcher supporting one-click region switching and cross-region multi-open on Windows"
 
 [dependencies]
 anyhow = "1"
@@ -11,6 +11,7 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["clock"] }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
 egui = "0.31"
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bnet_cache;
 mod bnet_config;
 mod bnet_log;
 mod murmur2;
