@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build self-contained Windows release executable
+        shell: pwsh
+        run: .\build-release.ps1 -Locked
+
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0, 7))" }
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+
+          $exeSrc = "target\release\bnet-account-switcher.exe"
+          $exeOut = "dist\bnet-account-switcher.exe"
+          $zipOut = "dist\bnet-account-switcher-$tag-windows-x64.zip"
+
+          Copy-Item $exeSrc $exeOut -Force
+          Compress-Archive -Path $exeOut, "README.md", "LICENSE" -DestinationPath $zipOut -Force
+
+          $hashes = @(
+            "$((Get-FileHash $exeOut -Algorithm SHA256).Hash.ToLower())  bnet-account-switcher.exe",
+            "$((Get-FileHash $zipOut -Algorithm SHA256).Hash.ToLower())  bnet-account-switcher-$tag-windows-x64.zip"
+          )
+          $hashes | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ascii
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bnet-account-switcher-windows-x64
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/bnet-account-switcher.exe
+            dist/bnet-account-switcher-*-windows-x64.zip
+            dist/SHA256SUMS.txt

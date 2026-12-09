@@ -1,0 +1,10 @@
+/target
+/dist
+*.pdb
+*.bak
+*.tmp
+vault.json
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
