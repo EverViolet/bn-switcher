@@ -9,6 +9,7 @@ use crate::region::Region;
 #[derive(Debug, Clone, Default)]
 pub struct BnetLogStatus {
     pub config_loaded: bool,
+    pub agent_connected: bool,
     pub multi_instance_authoritative: Option<bool>,
     pub region_configured: Option<Region>,
     pub login_triggered: bool,
@@ -102,6 +103,10 @@ pub fn parse_log_content(content: &str) -> BnetLogStatus {
         if line.contains("User Configuration File:") {
             st.config_loaded = true;
         }
+        if line.contains("Agent Version is now:") || line.contains("AgentManager is now initialized")
+        {
+            st.agent_connected = true;
+        }
         if let Some(rest) = line.split("Running in multiple-instance mode (authoritative=").nth(1) {
             if rest.starts_with("true") {
                 st.multi_instance_authoritative = Some(true);
@@ -147,6 +152,7 @@ mod tests {
         let sample = "\
 D 2026-12-08 11:25:00.794955 [Configuration] {Main} User Configuration File: C:\\Users\\test\\AppData\\Roaming\\Battle.net\\Battle.net.config\n\
 I 2026-12-08 11:25:00.796605 [Main] {Main} Running in multiple-instance mode (authoritative=false)\n\
+I 2026-12-08 11:25:01.100000 [Agent] {Agent} Agent Version is now: 2.42.1.9886 (retail)\n\
 I 2026-12-08 11:25:02.727121 [EnvironmentManager] {Main} Login parameters changed: address=kr.actual.battle.net:1119 region=KR\n\
 D 2026-12-08 11:25:05.602000 [UnifiedAuth] {Main} UAuth: status changed: ReceivedToken\n\
 I 2026-12-08 11:25:05.996776 [GSAccountProvider] {Main} Login triggered. entityId=1:0:1234abcd\n\
@@ -154,6 +160,7 @@ I 2026-12-08 11:25:06.003899 [AccountManager] {Main} Account site region code ch
 
         let st = parse_log_content(sample);
         assert!(st.config_loaded);
+        assert!(st.agent_connected);
         assert_eq!(st.multi_instance_authoritative, Some(false));
         assert_eq!(st.region_configured, Some(Region::Kr));
         assert!(st.token_received);

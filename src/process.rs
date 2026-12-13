@@ -21,8 +21,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, GetProcessTimes, OpenProcess, TerminateProcess,
-    WaitForSingleObject, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentThread, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+    TerminateProcess, WaitForSingleObject, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -62,7 +62,59 @@ pub fn list_all_bnet_pids() -> Vec<u32> {
     snapshot_bnet_entries().into_iter().map(|(pid, _)| pid).collect()
 }
 
+/// Returns all running `Agent.exe` (Battle.net Update Agent) PIDs.
+pub fn list_agent_pids() -> Vec<u32> {
+    snapshot_process_entries_by_name("Agent.exe")
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect()
+}
+
+/// Returns all running `Agent.exe` processes along with their full executable image path.
+pub fn list_agent_processes() -> Vec<(u32, Option<PathBuf>)> {
+    list_agent_pids()
+        .into_iter()
+        .map(|pid| (pid, query_process_image_path(pid)))
+        .collect()
+}
+
+/// Queries the full Win32 executable path of `pid` without requiring admin privileges.
+pub fn query_process_image_path(pid: u32) -> Option<PathBuf> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    }
+}
+
+/// Returns whether any Windows process with `pid` is still running.
+pub fn is_any_pid_alive(pid: u32) -> bool {
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let wait = WaitForSingleObject(handle, 0);
+        CloseHandle(handle);
+        // WAIT_TIMEOUT (0x102) means the process has not exited yet.
+        wait == 0x0000_0102
+    }
+}
+
 fn snapshot_bnet_entries() -> Vec<(u32, u32)> {
+    snapshot_process_entries_by_name("Battle.net.exe")
+}
+
+fn snapshot_process_entries_by_name(target_exe: &str) -> Vec<(u32, u32)> {
     let mut results = Vec::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -81,7 +133,7 @@ fn snapshot_bnet_entries() -> Vec<(u32, u32)> {
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
                 let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                if exe.eq_ignore_ascii_case("Battle.net.exe") {
+                if exe.eq_ignore_ascii_case(target_exe) {
                     results.push((entry.th32ProcessID, entry.th32ParentProcessID));
                 }
                 if Process32NextW(snap, &mut entry) == 0 {
@@ -192,6 +244,74 @@ pub fn close_all_bnet(graceful_timeout: Duration) -> Result<()> {
     let wait_deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < wait_deadline && !list_all_bnet_pids().is_empty() {
         thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+/// Closes all running `Agent.exe` (Battle.net Update Agent) processes so `product.db`
+/// is flushed and safe to swap across regions. Should only be called when no `Battle.net.exe`
+/// is running.
+pub fn close_all_agent(graceful_timeout: Duration) -> Result<()> {
+    let pids = list_agent_pids();
+    close_agent_pids(&pids, graceful_timeout)
+}
+
+/// Closes only the specified `Agent.exe` PIDs without affecting other running `Agent.exe` instances.
+pub fn close_agent_pids(target_pids: &[u32], graceful_timeout: Duration) -> Result<()> {
+    if target_pids.is_empty() {
+        return Ok(());
+    }
+    let alive_targets = || -> Vec<u32> {
+        target_pids
+            .iter()
+            .copied()
+            .filter(|&pid| is_any_pid_alive(pid))
+            .collect()
+    };
+
+    let current = alive_targets();
+    if current.is_empty() {
+        return Ok(());
+    }
+
+    let mut posted_close = false;
+    for &pid in &current {
+        for hwnd in find_top_level_windows(pid, false) {
+            unsafe {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            posted_close = true;
+        }
+    }
+
+    let wait_budget = if posted_close {
+        graceful_timeout
+    } else {
+        graceful_timeout.min(Duration::from_millis(250))
+    };
+    let deadline = Instant::now() + wait_budget;
+    while Instant::now() < deadline {
+        if alive_targets().is_empty() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+
+    for pid in alive_targets() {
+        terminate_pid(pid);
+    }
+
+    let wait_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < wait_deadline && !alive_targets().is_empty() {
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    let remaining = alive_targets();
+    if !remaining.is_empty() {
+        anyhow::bail!(
+            "未能关闭 Battle.net Update Agent (PID {:?})，可能是权限不足（请尝试以与战网相同权限运行切换器）",
+            remaining
+        );
     }
     Ok(())
 }

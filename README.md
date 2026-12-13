@@ -12,6 +12,7 @@ A lightweight Windows account switcher and multi-instance launcher for Blizzard 
 - **One-Click Region Switching**: Switch seamlessly across **China (CN)**, **Asia (KR/TW)**, **Americas (US)**, and **Europe (EU)** without reinstalling Battle.net or manually editing configs.
 - **Sign In Once, Saved Permanently**: Log in once per account and switch or multi-open with a single click thereafter. **No plaintext passwords are ever read or stored.**
 - **Automatic BattleTag Naming**: Newly saved accounts automatically default to their BattleTag (`Name#1234`) when no custom nickname is entered.
+- **Per-Region Isolated Game Directories (Switch & Multi-Open)**: Optionally keep separate game installation folders for each region (e.g., CN vs. KR/US/EU) under **Settings → 大区游戏目录**, preventing repeated cross-region patching during both one-click switching and simultaneous cross-region multi-open.
 - **Running Client Controls**: View running Battle.net clients in real time with one-click window focus, individual close, or close-all controls.
 
 ## Download & Run
@@ -35,6 +36,7 @@ A lightweight Windows account switcher and multi-instance launcher for Blizzard 
 - **Multi-Open a Single Account**: Click **「多开」 (Multi-Open)** on any other account card to keep existing Battle.net windows running and open a new logged-in client (works for both same-region and cross-region accounts).
 - **Batch Multi-Open**: Check multiple account cards on the left and click **「一键批量多开」 (Batch Multi-Open)** to launch all selected accounts sequentially.
 - **Managing Running Windows**: Use **「聚焦」 (Focus)** and **「关闭」 (Close)** under each active account card, or **「关闭全部战网」 (Close All)** in the top bar.
+- **Separate Game Folders per Region (Optional)**: Open **Settings → 「大区游戏目录」** and enable per-region game directory isolation. Set each region's game folder in the dialog (or locate/install inside that region's Battle.net); both one-click switching and simultaneous cross-region multi-open will keep each region's game files completely independent without re-downloading region patches.
 
 ### 3. Command-Line Usage (Optional)
 
@@ -117,6 +119,7 @@ Released under the [MIT License](LICENSE).
 - **多服一键切换**：支持 **中国 (CN)**、**亚洲 (KR/TW)**、**美洲 (US)**、**欧洲 (EU)** 之间快速切换，无需重装客户端或手动改配置。
 - **一次登录，永久保存**：任意账号仅需正常登录一次即可长期保存登录状态，后续免输入账号密码一键切换或多开。本工具**不读取、不存储任何明文密码**。
 - **自动战网 ID 命名**：未手动填写备注名时，自动读取并默认以战网 ID（如 `Name#1234`）命名账号。
+- **分大区独立游戏目录（切服与跨区多开免重下）**：可在 **「设置 → 大区游戏目录」** 中启用按大区隔离游戏目录，为国服与外服分别保存独立的游戏安装路径，无论一键切服还是跨服同时多开都不会互相触发反复覆盖更新。
 - **运行状态管理**：实时显示已打开的战网客户端，支持一键聚焦窗口、单个关闭或全部关闭。
 
 ## 下载与运行
@@ -140,6 +143,7 @@ Released under the [MIT License](LICENSE).
 - **单个多开**：在已有战网运行时，点击任意其他账号的 **「多开」**，会保留现有窗口并直接免密打开一个新的战网客户端（同服、跨服均可）。
 - **批量多开**：勾选多个账号卡片左侧的复选框，点击上方 **「一键批量多开」** 即可按顺序自动拉起全部所选账号。
 - **管理运行中的窗口**：正在运行的账号卡片下方提供 **「聚焦」** 和 **「关闭」** 按钮，顶部提供 **「关闭全部战网」** 按钮。
+- **按大区使用不同游戏目录（可选）**：打开 **「设置 → 大区游戏目录」** 并勾选启用，为各大区分别设置独立游戏路径（或在该区战网中直接安装 /「定位游戏」）；开启后无论是切换大区还是同时跨服多开，各大区都会使用各自的游戏目录，不会反复重新下载区域补丁。
 
 ### 3. 命令行模式（可选）
 

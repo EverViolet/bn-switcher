@@ -2,7 +2,7 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Frame, Layout,
     Margin, RichText, Stroke, Vec2,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::process::Command;
 use std::time::Duration;
 
@@ -56,22 +56,37 @@ impl Default for EditAccountModal {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    GameDirs,
+}
+
 struct SettingsModal {
     open: bool,
+    tab: SettingsTab,
     draft_exe: String,
     draft_wait_secs: u64,
     draft_force_setregion: bool,
     draft_auto_sync: bool,
+    draft_isolate_game_dirs: bool,
+    selected_dir_region: Region,
+    /// Per-(Region, game_uid) editable path drafts inside the GameDirs tab.
+    draft_game_paths: HashMap<(Region, String), String>,
 }
 
 impl Default for SettingsModal {
     fn default() -> Self {
         Self {
             open: false,
+            tab: SettingsTab::General,
             draft_exe: String::new(),
             draft_wait_secs: 8,
             draft_force_setregion: false,
             draft_auto_sync: true,
+            draft_isolate_game_dirs: false,
+            selected_dir_region: Region::Cn,
+            draft_game_paths: HashMap::new(),
         }
     }
 }
@@ -109,12 +124,22 @@ impl SwitcherApp {
     }
 
     fn open_settings(&mut self, snap: &SharedState) {
+        self.controller.send(WorkerCommand::RefreshRegionDbs);
+        let selected_dir_region = snap
+            .vault
+            .active_game_dir_region
+            .or_else(|| snap.live_config.as_ref().and_then(|c| c.last_login_region))
+            .unwrap_or(Region::Cn);
         self.settings_modal = SettingsModal {
             open: true,
+            tab: SettingsTab::General,
             draft_exe: snap.vault.settings.bnet_exe_path.clone().unwrap_or_default(),
             draft_wait_secs: snap.vault.settings.multi_launch_wait_secs,
             draft_force_setregion: snap.vault.settings.force_setregion_arg,
             draft_auto_sync: snap.vault.settings.auto_sync_tokens,
+            draft_isolate_game_dirs: snap.vault.settings.isolate_game_dirs_by_region,
+            selected_dir_region,
+            draft_game_paths: HashMap::new(),
         };
     }
 
@@ -1060,104 +1085,441 @@ impl SwitcherApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(490.0, 340.0))
+            .fixed_size(Vec2::new(540.0, 400.0))
             .show(ctx, |ui| {
-                ui.label("Battle.net.exe 路径：");
+                // Tab bar: 常规设置 | 大区游戏目录
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings_modal.draft_exe)
-                            .desired_width(345.0)
-                            .hint_text(r"C:\Program Files (x86)\Battle.net\Battle.net.exe"),
-                    );
-                    if ui.button("自动检测").clicked() {
-                        self.controller.send(WorkerCommand::AutoDetectBnetExe);
-                        if let Some(p) = snap.resolve_bnet_exe() {
-                            self.settings_modal.draft_exe = p.to_string_lossy().to_string();
-                        }
+                    let gen_sel = self.settings_modal.tab == SettingsTab::General;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("常规设置")
+                                    .color(if gen_sel {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_rgb(190, 204, 224)
+                                    })
+                                    .strong(),
+                            )
+                            .fill(if gen_sel {
+                                Color32::from_rgb(0, 132, 214)
+                            } else {
+                                Color32::from_rgb(32, 42, 60)
+                            }),
+                        )
+                        .clicked()
+                    {
+                        self.settings_modal.tab = SettingsTab::General;
+                    }
+
+                    let dir_sel = self.settings_modal.tab == SettingsTab::GameDirs;
+                    let dir_label = if snap.vault.settings.isolate_game_dirs_by_region {
+                        "大区游戏目录（已启用）"
+                    } else {
+                        "大区游戏目录"
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(dir_label)
+                                    .color(if dir_sel {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_rgb(190, 204, 224)
+                                    })
+                                    .strong(),
+                            )
+                            .fill(if dir_sel {
+                                Color32::from_rgb(0, 132, 214)
+                            } else {
+                                Color32::from_rgb(32, 42, 60)
+                            }),
+                        )
+                        .clicked()
+                    {
+                        self.settings_modal.tab = SettingsTab::GameDirs;
+                        self.controller.send(WorkerCommand::RefreshRegionDbs);
                     }
                 });
 
-                ui.add_space(10.0);
-                ui.checkbox(
-                    &mut self.settings_modal.draft_auto_sync,
-                    "自动保活同步：战网刷新 UnifiedAuth 令牌时自动更新本地仓库备份",
-                );
-
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label("批量多开单账号最长等待时间（秒）：");
-                    ui.add(egui::Slider::new(
-                        &mut self.settings_modal.draft_wait_secs,
-                        3..=20,
-                    ));
-                });
-
-                ui.add_space(6.0);
-                ui.checkbox(
-                    &mut self.settings_modal.draft_force_setregion,
-                    "高级：启动时附加 --setregion 参数（默认关闭，推荐保持关闭）",
-                );
-                ui.label(
-                    RichText::new(
-                        "  说明：通过 Battle.net.config 写入目标大区可避免战网触发 DeleteToken() 清空令牌，同时保持登录页全服区域解锁。",
-                    )
-                    .size(11.5)
-                    .color(Color32::from_rgb(172, 188, 212)),
-                );
-
-                ui.add_space(10.0);
                 ui.separator();
                 ui.add_space(6.0);
 
-                ui.horizontal(|ui| {
-                    if ui.button("立即写入战网原生多开与全服配置").clicked() {
-                        self.controller
-                            .send(WorkerCommand::EnableNativeMultiInstance);
-                    }
-                    if ui.button("打开数据目录").clicked() {
-                        if let Some(dir) = snap.vault_path.parent() {
-                            let _ = std::fs::create_dir_all(dir);
-                            let _ = Command::new("explorer").arg(dir).spawn();
-                        }
-                    }
-                });
-
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!("仓库路径: {}", snap.vault_path.display()))
-                        .size(11.0)
-                        .color(Color32::from_rgb(156, 174, 200)),
-                );
-
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let save_btn = egui::Button::new(
-                            RichText::new("保存设置").color(Color32::WHITE).strong(),
-                        )
-                        .fill(Color32::from_rgb(0, 132, 214));
-                        if ui.add(save_btn).clicked() {
-                            let exe_opt = {
-                                let t = self.settings_modal.draft_exe.trim();
-                                if t.is_empty() {
-                                    None
-                                } else {
-                                    Some(t.to_string())
+                match self.settings_modal.tab {
+                    SettingsTab::General => {
+                        ui.label("Battle.net.exe 路径：");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_modal.draft_exe)
+                                    .desired_width(390.0)
+                                    .hint_text(r"C:\Program Files (x86)\Battle.net\Battle.net.exe"),
+                            );
+                            if ui.button("自动检测").clicked() {
+                                self.controller.send(WorkerCommand::AutoDetectBnetExe);
+                                if let Some(p) = snap.resolve_bnet_exe() {
+                                    self.settings_modal.draft_exe =
+                                        p.to_string_lossy().to_string();
                                 }
+                            }
+                        });
+
+                        ui.add_space(10.0);
+                        ui.checkbox(
+                            &mut self.settings_modal.draft_auto_sync,
+                            "自动保活同步：战网刷新 UnifiedAuth 令牌时自动更新本地仓库备份",
+                        );
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("批量多开单账号最长等待时间（秒）：");
+                            ui.add(egui::Slider::new(
+                                &mut self.settings_modal.draft_wait_secs,
+                                3..=20,
+                            ));
+                        });
+
+                        ui.add_space(6.0);
+                        ui.checkbox(
+                            &mut self.settings_modal.draft_force_setregion,
+                            "高级：启动时附加 --setregion 参数（默认关闭，推荐保持关闭）",
+                        );
+                        ui.label(
+                            RichText::new(
+                                "  说明：通过 Battle.net.config 写入目标大区可避免战网触发 DeleteToken() 清空令牌，同时保持登录页全服区域解锁。",
+                            )
+                            .size(11.5)
+                            .color(Color32::from_rgb(172, 188, 212)),
+                        );
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        ui.horizontal(|ui| {
+                            if ui.button("立即写入战网原生多开与全服配置").clicked() {
+                                self.controller
+                                    .send(WorkerCommand::EnableNativeMultiInstance);
+                            }
+                            if ui.button("打开数据目录").clicked() {
+                                if let Some(dir) = snap.vault_path.parent() {
+                                    let _ = std::fs::create_dir_all(dir);
+                                    let _ = Command::new("explorer").arg(dir).spawn();
+                                }
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("仓库路径: {}", snap.vault_path.display()))
+                                .size(11.0)
+                                .color(Color32::from_rgb(156, 174, 200)),
+                        );
+
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let save_btn = egui::Button::new(
+                                    RichText::new("保存设置").color(Color32::WHITE).strong(),
+                                )
+                                .fill(Color32::from_rgb(0, 132, 214));
+                                if ui.add(save_btn).clicked() {
+                                    let exe_opt = {
+                                        let t = self.settings_modal.draft_exe.trim();
+                                        if t.is_empty() {
+                                            None
+                                        } else {
+                                            Some(t.to_string())
+                                        }
+                                    };
+                                    self.controller.send(WorkerCommand::UpdateSettings(
+                                        AppSettings {
+                                            bnet_exe_path: exe_opt,
+                                            multi_launch_wait_secs: self
+                                                .settings_modal
+                                                .draft_wait_secs,
+                                            force_setregion_arg: self
+                                                .settings_modal
+                                                .draft_force_setregion,
+                                            auto_sync_tokens: self.settings_modal.draft_auto_sync,
+                                            isolate_game_dirs_by_region: snap
+                                                .vault
+                                                .settings
+                                                .isolate_game_dirs_by_region,
+                                        },
+                                    ));
+                                    self.settings_modal.open = false;
+                                }
+                                if ui.button("取消").clicked() {
+                                    self.settings_modal.open = false;
+                                }
+                            });
+                        });
+                    }
+                    SettingsTab::GameDirs => {
+                        let mut isolated = snap.vault.settings.isolate_game_dirs_by_region;
+                        if ui
+                            .checkbox(
+                                &mut isolated,
+                                RichText::new("启用按大区独立游戏目录（支持一键切服与跨区同时多开）")
+                                    .strong(),
+                            )
+                            .changed()
+                        {
+                            self.settings_modal.draft_isolate_game_dirs = isolated;
+                            self.controller
+                                .send(WorkerCommand::SetIsolateGameDirs(isolated));
+                        }
+
+                        ui.label(
+                            RichText::new(
+                                "开启后，每个大区运行独立后台 Agent 实例与独立游戏目录：不仅切服免重下，跨区同时多开国服/外服也不会互相触发版本覆盖更新。",
+                            )
+                            .size(11.5)
+                            .color(Color32::from_rgb(172, 188, 212)),
+                        );
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if isolated {
+                                badge(
+                                    ui,
+                                    "已启用",
+                                    Color32::from_rgb(22, 132, 78),
+                                    Color32::from_rgb(230, 255, 240),
+                                );
+                                let running_agents: Vec<String> = Region::ALL
+                                    .iter()
+                                    .filter_map(|&r| {
+                                        let s = snap.region_db_summaries.get(&r)?;
+                                        s.running_pid.map(|_| {
+                                            match s.running_port {
+                                                Some(p) => format!("{}(:{})", r.short_zh(), p),
+                                                None => r.short_zh().to_string(),
+                                            }
+                                        })
+                                    })
+                                    .collect();
+                                let status_text = if running_agents.is_empty() {
+                                    "独立 Agent 将在启动对应大区战网时自动拉起".to_string()
+                                } else {
+                                    format!("运行中的独立 Agent: {}", running_agents.join(" / "))
+                                };
+                                ui.label(
+                                    RichText::new(status_text)
+                                        .size(12.0)
+                                        .color(Color32::from_rgb(110, 214, 162)),
+                                );
+                            } else {
+                                badge(
+                                    ui,
+                                    "未启用",
+                                    Color32::from_rgb(160, 102, 24),
+                                    Color32::WHITE,
+                                );
+                                ui.label(
+                                    RichText::new("勾选上方开关或修改任意大区路径将自动启用")
+                                        .size(12.0)
+                                        .color(Color32::from_rgb(245, 196, 86)),
+                                );
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            for r in Region::ALL {
+                                let sel = self.settings_modal.selected_dir_region == r;
+                                let sum = snap.region_db_summaries.get(&r);
+                                let has_db = sum.map(|s| s.has_db).unwrap_or(false);
+                                let is_running = sum.and_then(|s| s.running_pid).is_some();
+                                let (cr, cg, cb) = r.badge_rgb();
+                                let label = if is_running {
+                                    format!("{} ●", r.short_zh())
+                                } else if has_db {
+                                    format!("{} ✓", r.short_zh())
+                                } else {
+                                    r.short_zh().to_string()
+                                };
+                                let btn = egui::Button::new(
+                                    RichText::new(label)
+                                        .size(12.0)
+                                        .color(if sel {
+                                            Color32::WHITE
+                                        } else {
+                                            Color32::from_rgb(206, 218, 236)
+                                        })
+                                        .strong(),
+                                )
+                                .fill(if sel {
+                                    Color32::from_rgb(cr, cg, cb)
+                                } else {
+                                    Color32::from_rgb(34, 44, 62)
+                                });
+                                if ui.add(btn).clicked() {
+                                    self.settings_modal.selected_dir_region = r;
+                                }
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        let reg = self.settings_modal.selected_dir_region;
+                        let summary = snap.region_db_summaries.get(&reg);
+                        let has_snapshot = summary.map(|s| s.has_db).unwrap_or(false);
+                        let has_pending = summary.map(|s| s.has_pending_edit).unwrap_or(false);
+                        let games = summary.map(|s| s.games.as_slice()).unwrap_or(&[]);
+
+                        if has_pending {
+                            ui.label(
+                                RichText::new(format!(
+                                    "提示：[{}] 有待生效的目录修改，将在下次重启或切换该大区时自动应用。",
+                                    reg.short_zh()
+                                ))
+                                .size(11.5)
+                                .color(Color32::from_rgb(245, 196, 86)),
+                            );
+                            ui.add_space(4.0);
+                        }
+
+                        Frame::new()
+                            .fill(Color32::from_rgb(16, 21, 32))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(10))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(44, 58, 82)))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .max_height(150.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        if !has_snapshot {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "[{}] 尚未建立独立目录配置。首次启动该大区账号时会自动初始化，或点击下方按钮立即从当前战网初始化。",
+                                                    reg.label_zh()
+                                                ))
+                                                .size(12.0)
+                                                .color(Color32::from_rgb(174, 190, 214)),
+                                            );
+                                            if !snap.live_games.is_empty() {
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    RichText::new("当前系统战网已识别的游戏目录：")
+                                                        .size(11.5)
+                                                        .color(Color32::from_rgb(156, 174, 200)),
+                                                );
+                                                for g in &snap.live_games {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "  • {}  ({})",
+                                                            g.display_title(),
+                                                            g.install_path
+                                                        ))
+                                                        .size(11.5)
+                                                        .color(Color32::from_rgb(188, 202, 224)),
+                                                    );
+                                                }
+                                            }
+                                        } else if games.is_empty() {
+                                            ui.label(
+                                                RichText::new("该大区独立库中暂无已安装游戏记录。")
+                                                    .size(12.0)
+                                                    .color(Color32::from_rgb(174, 190, 214)),
+                                            );
+                                        } else {
+                                            for game in games {
+                                                let key = (reg, game.uid.clone());
+                                                let draft = self
+                                                    .settings_modal
+                                                    .draft_game_paths
+                                                    .entry(key.clone())
+                                                    .or_insert_with(|| game.install_path.clone());
+
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(game.display_title())
+                                                            .size(12.5)
+                                                            .strong()
+                                                            .color(Color32::from_rgb(228, 236, 250)),
+                                                    );
+                                                    if !game.version.is_empty() {
+                                                        ui.label(
+                                                            RichText::new(format!("v{}", game.version))
+                                                                .size(11.0)
+                                                                .color(Color32::from_rgb(142, 160, 186)),
+                                                        );
+                                                    }
+                                                });
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(draft)
+                                                            .desired_width(420.0),
+                                                    );
+                                                    let norm_draft =
+                                                        crate::product_db::normalize_agent_install_path(draft);
+                                                    let norm_cur =
+                                                        crate::product_db::normalize_agent_install_path(
+                                                            &game.install_path,
+                                                        );
+                                                    let changed =
+                                                        !norm_draft.is_empty() && norm_draft != norm_cur;
+                                                    if ui
+                                                        .add_enabled(
+                                                            changed,
+                                                            egui::Button::new("应用"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        *draft = norm_draft.clone();
+                                                        self.controller.send(
+                                                            WorkerCommand::PatchRegionGamePath {
+                                                                region: reg,
+                                                                uid: game.uid.clone(),
+                                                                new_path: norm_draft,
+                                                            },
+                                                        );
+                                                    }
+                                                });
+                                                ui.add_space(6.0);
+                                            }
+                                        }
+                                    });
+                            });
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let sync_lbl = if has_snapshot {
+                                format!("用系统战网覆盖 [{}] 目录", reg.short_zh())
+                            } else {
+                                format!("从系统战网初始化 [{}]", reg.short_zh())
                             };
-                            self.controller.send(WorkerCommand::UpdateSettings(AppSettings {
-                                bnet_exe_path: exe_opt,
-                                multi_launch_wait_secs: self.settings_modal.draft_wait_secs,
-                                force_setregion_arg: self.settings_modal.draft_force_setregion,
-                                auto_sync_tokens: self.settings_modal.draft_auto_sync,
-                            }));
-                            self.settings_modal.open = false;
-                        }
-                        if ui.button("取消").clicked() {
-                            self.settings_modal.open = false;
-                        }
-                    });
-                });
+                            if ui.button(sync_lbl).clicked() {
+                                self.settings_modal
+                                    .draft_game_paths
+                                    .retain(|(r, _), _| *r != reg);
+                                self.controller
+                                    .send(WorkerCommand::SyncLiveDbToRegion(reg));
+                            }
+
+                            if snap.has_original_db_backup
+                                && ui
+                                    .button(
+                                        RichText::new("恢复系统初始备份")
+                                            .color(Color32::from_rgb(255, 168, 120)),
+                                    )
+                                    .on_hover_text("将系统战网游戏目录恢复为启用本功能前的原始状态（需先关闭战网）")
+                                    .clicked()
+                            {
+                                self.controller
+                                    .send(WorkerCommand::RestoreOriginalProductDb);
+                            }
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button("关闭").clicked() {
+                                    self.settings_modal.open = false;
+                                }
+                            });
+                        });
+                    }
+                }
             });
         if !open {
             self.settings_modal.open = false;

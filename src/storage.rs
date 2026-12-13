@@ -119,6 +119,8 @@ pub struct AppSettings {
     pub force_setregion_arg: bool,
     #[serde(default = "default_true")]
     pub auto_sync_tokens: bool,
+    #[serde(default)]
+    pub isolate_game_dirs_by_region: bool,
 }
 
 fn default_batch_timeout() -> u64 {
@@ -136,6 +138,7 @@ impl Default for AppSettings {
             multi_launch_wait_secs: default_batch_timeout(),
             force_setregion_arg: false,
             auto_sync_tokens: true,
+            isolate_game_dirs_by_region: false,
         }
     }
 }
@@ -146,6 +149,10 @@ pub struct VaultData {
     pub schema_version: u32,
     #[serde(default)]
     pub settings: AppSettings,
+    #[serde(default)]
+    pub active_game_dir_region: Option<Region>,
+    #[serde(default)]
+    pub pending_game_dir_apply: bool,
     #[serde(default)]
     pub accounts: Vec<AccountProfile>,
 }
@@ -242,8 +249,7 @@ pub fn load_vault(path: &Path) -> Result<VaultData> {
     if !path.exists() {
         return Ok(VaultData {
             schema_version: 1,
-            settings: AppSettings::default(),
-            accounts: Vec::new(),
+            ..Default::default()
         });
     }
     let text = fs::read_to_string(path)
